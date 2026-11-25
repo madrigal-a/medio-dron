@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Medio dron · Control de altura</title>
+<!-- Mismo estilo que el dashboard del equipo (sensor-tests/dual-usb-origin/dashboard.html).
+     Habla por Web Serial con control_altura/src/main.cpp. Abrir en Chrome o Edge:
+       py -3.12 -m http.server 8001 --bind 127.0.0.1 --directory control_altura
+       http://localhost:8001/dashboard.html                                              -->
+<style>
+:root{color-scheme:dark;font-family:Segoe UI,system-ui,sans-serif;background:#0b1220;color:#e8eef9}*{box-sizing:border-box}
+body{margin:0;padding:24px}main{max-width:1240px;margin:auto}
+header,.toolbar,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:30px;letter-spacing:-1px;margin:6px 0}h2{font-size:15px;margin:0 0 14px}p,small{color:#a7b7cc;line-height:1.5}
+.eyebrow{color:#65dfcf;font-size:12px;letter-spacing:2px}
+button{border:1px solid #344861;border-radius:9px;padding:9px 14px;background:#203149;color:inherit;cursor:pointer;font:inherit}
+button.primary{background:#65dfcf;color:#09241f;border-color:#65dfcf;font-weight:600}
+button.stop{background:#e5484d;border-color:#e5484d;color:white;font-weight:700;font-size:18px;padding:14px 26px}
+button.warn{background:#5a4320;border-color:#a77b2c}
+button:disabled{opacity:.4;cursor:default}
+input{width:80px;padding:9px;border-radius:9px;border:1px solid #344861;background:#0e1828;color:inherit;font:14px ui-monospace,Consolas,monospace}
+.toolbar{margin:16px 0}.pill{padding:7px 12px;border-radius:30px;background:#213149;color:#bdccdf;font-size:13px}
+.pill.good{background:#153b35;color:#7fe2ba}.pill.bad{background:#452831;color:#ffb0b7}.pill.hot{background:#5a4320;color:#ffd58a}
+.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.card,section{background:#131f30;border:1px solid #26364d;border-radius:14px;padding:18px}
+.value{font:500 34px ui-monospace,Consolas,monospace;margin:8px 0}.unit{font-size:18px;color:#96aac4}
+.c-z{color:#ffcc80}.c-obj{color:#65dfcf}.c-m1{color:#83b6ff}.c-m2{color:#e3acff}.c-br{color:#7fe2ba}
+.layout{display:grid;grid-template-columns:380px 1fr;gap:14px;margin:14px 0}
+.ctl{display:flex;flex-direction:column;gap:14px}.ctl .row{justify-content:flex-start}
+canvas{width:100%;height:170px;display:block}.legend{display:flex;gap:14px;font-size:12px}
+.plots{display:flex;flex-direction:column;gap:14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;height:150px;overflow:auto;font:12px/1.6 Consolas,monospace;color:#a9bfd9;margin:0}
+kbd{background:#203149;border:1px solid #344861;border-radius:5px;padding:1px 6px;font:12px ui-monospace,monospace}
+#message{min-height:24px}.big{font-size:13px;color:#98abc4}
+@media(max-width:900px){.layout{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,1fr)}}
+</style>
+<main>
+<header>
+  <div><div class="eyebrow">BICOPTER / CONTROL LAB</div><h1>Control de altura <span class="unit">/ PID + Kalman</span></h1>
+  <p>Firmware <code>control_altura</code> · USB Serial · latido cada 100 ms</p></div>
+  <div class="row"><span class="pill" id="imuHz">IMU —</span><span class="pill" id="tofHz">ToF —</span><span class="pill" id="modo">—</span><span class="pill" id="state" role="status">Desconectado</span></div>
+</header>
+
+<div class="toolbar">
+  <div><button class="primary" id="connect">Conectar ESP32</button> <button id="disconnect" disabled>Desconectar</button>
+  <label class="big"><input type="checkbox" id="autoCero" checked style="width:auto"> cero al conectar (carrito ABAJO)</label></div>
+  <button class="stop" id="stop" title="Espacio o Esc">PARO</button>
+</div>
+<p id="message" aria-live="polite">Cierra control.py, banco.py o cualquier otro programa que use el puerto antes de conectar.</p>
+
+<div class="cards">
+  <div class="card"><span class="c-z">ALTURA</span><div class="value"><span id="z">—</span><span class="unit"> mm</span></div><small id="zRaw">ToF: — · techo: —</small></div>
+  <div class="card"><span class="c-obj">OBJETIVO</span><div class="value"><span id="zObj">—</span><span class="unit"> mm</span></div><small id="zRef">setpoint: —</small></div>
+  <div class="card"><span class="c-m1">MOTOR 1 (izq.)</span><div class="value"><span id="m1">—</span><span class="unit"> %</span></div><small id="m1us">— µs</small></div>
+  <div class="card"><span class="c-m2">MOTOR 2 (der.)</span><div class="value"><span id="m2">—</span><span class="unit"> %</span></div><small id="m2us">— µs</small></div>
+  <div class="card"><span class="c-br">BRAZO</span><div class="value"><span id="brazo">—</span><span class="unit">°</span></div><small id="wbrazo">— °/s</small></div>
+</div>
+
+<div class="layout">
+  <div class="ctl">
+    <section><h2>Altura (PID)</h2>
+      <div class="row"><input id="zIn" type="number" value="30" min="0" max="180"> <button class="primary" id="zGo">Ir a esta altura</button></div>
+      <div class="row" style="margin-top:10px"><button data-z="20">20</button><button data-z="30">30</button><button data-z="50">50</button><button data-z="80">80</button><button class="warn" id="baja">Aterrizar</button></div>
+      <small>Despega solo, aprende el hover y se queda. <kbd>↑</kbd><kbd>↓</kbd> = ±10 mm.</small>
+    </section>
+    <section><h2>Manual (lazo abierto)</h2>
+      <div class="row">Ambos <input id="mIn" type="number" value="30" min="0" max="70"> % <button id="mGo">Aplicar</button></div>
+      <div class="row" style="margin-top:10px">M1 <input id="m1In" type="number" value="10"> <button id="m1Go">M1</button> M2 <input id="m2In" type="number" value="10"> <button id="m2Go">M2</button></div>
+      <small><kbd>↑</kbd><kbd>↓</kbd> = ±1 % en manual. Sirve para buscar el hover y ver si los dos motores responden igual.</small>
+    </section>
+    <section><h2>Trim (un lado empuja más)</h2>
+      <div class="row"><button id="trimL">◀ más M2</button><span class="value" style="font-size:22px;margin:0 8px"><span id="trim">0</span> µs</span><button id="trimR">más M1 ▶</button><button id="trim0">0</button></div>
+      <small><kbd>←</kbd><kbd>→</kbd> = ±5 µs. +trim suma al motor 1 y resta al motor 2.</small>
+    </section>
+    <section><h2>Ajustes</h2>
+      <div class="row">Tope <input id="maxIn" type="number" value="68"> % <button id="maxGo">Fijar</button> <span class="big" id="tope">tope: 68 %</span></div>
+      <div class="row" style="margin-top:8px">Hover <input id="hoverIn" type="number" value="58"> % <button id="hoverGo">Fijar</button> <span class="big" id="hover">—</span></div>
+      <div class="row" style="margin-top:8px">ωn <input id="wnIn" type="number" value="3" step="0.5"> ζ <input id="zetaIn" type="number" value="1" step="0.1"> <button id="ganGo">Aplicar</button></div>
+      <div class="row" style="margin-top:8px"><button id="cero">Cero</button><button id="eje">Eje (motor 1 arriba)</button><button id="ver">Ver estado</button><button id="tofinv" title="Si al subir el carrito a mano la ALTURA baja">Invertir ToF</button></div>
+      <div class="row" style="margin-top:8px">Kalman: <button id="acel0">solo ToF</button><button id="acel1">ToF + acelerómetro</button></div>
+      <div class="row" style="margin-top:8px"><button id="rec">● Grabar CSV</button><span class="big" id="recInfo"></span></div>
+    </section>
+  </div>
+  <div class="plots">
+    <section><div class="row"><h2>Altura · 20 s</h2><div class="legend"><span class="c-obj">objetivo</span><span style="color:#5f7894">setpoint</span><span style="color:#ffcc80">ToF</span><span style="color:#ff8a65">Kalman</span></div></div><canvas id="pZ"></canvas></section>
+    <section><div class="row"><h2>Motores · 20 s (%)</h2><div class="legend"><span class="c-m1">M1</span><span class="c-m2">M2</span><span style="color:#5f7894">hover</span></div></div><canvas id="pU"></canvas></section>
+    <section><div class="row"><h2>PID · 20 s (µs)</h2><div class="legend"><span style="color:#65dfcf">P</span><span style="color:#ffcc80">I</span><span style="color:#e3acff">D</span></div></div><canvas id="pPid"></canvas></section>
+    <section><div class="row"><h2>Brazo · 20 s (°)</h2><div class="legend"><span class="c-br">ángulo</span></div></div><canvas id="pB"></canvas></section>
+  </div>
+</div>
+<section><div class="row"><h2>Mensajes del ESP32</h2><span class="big" id="paro"></span><button id="clear">Limpiar</button></div><pre id="log"></pre></section>
+<p class="big">Teclado (fuera de las cajas de texto): <kbd>Espacio</kbd>/<kbd>Esc</kbd> PARO · <kbd>↑</kbd><kbd>↓</kbd> altura o gas · <kbd>←</kbd><kbd>→</kbd> trim ·
+si la página pierde el foco o se cierra, el ESP32 para los motores (deja de recibir el latido).</p>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const MODOS = ['PARADO','ARMADO','MANUAL','DESPEGUE','ALTURA','ATERRIZAJE'];
+const CLASE_MODO = ['good','hot','hot','bad','bad','hot'];
+let port = null, reader = null, writer = null, reading = null, stopping = false;
+let campos = null;            // nombres de columnas (de la cabecera "t_ms,..." que manda el ESP32)
+let last = null, lastAt = 0, hist = [], logs = [];
+let tope = 68, trim = 0, armando = false, latido = null, ceroPendiente = false;
+let grabando = false, grabacion = [];
+
+// ---------- envío ----------
+async function send(cmd) {
+  if (!writer) return;
+  try { await writer.write(new TextEncoder().encode(cmd + '\n')); } catch (e) { log('# no se pudo mandar: ' + e.message); }
+  if (cmd !== 'k') log('> ' + cmd);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const armado = () => last && last.armado === 1;
+// Comandos que dan gas: arman primero (2 s en 0 %) si hace falta.
+async function conGas(cmd) {
+  if (!port || armando) return;
+  if (!armado()) { armando = true; await send('a'); $('message').textContent = 'Armando (2 s en 0 %)...'; await sleep(2200); armando = false; }
+  await send(cmd);
+}
+function paro() { send('s'); }
+
+// ---------- recepción ----------
+function log(line) { logs.push(line); logs = logs.slice(-120); $('log').textContent = logs.join('\n'); $('log').scrollTop = 1e9; }
+function receive(line) {
+  line = line.trim();
+  if (!line) return;
+  if (line.startsWith('t_ms,')) { campos = line.split(','); return; }
+  const p = line.split(',');
+  if (campos && p.length === campos.length && /^\d+$/.test(p[0])) {
+    const s = {}; campos.forEach((c, i) => s[c] = Number(p[i]));
+    s.at = performance.now(); last = s; lastAt = s.at;
+    hist.push(s); hist = hist.filter(h => h.at >= s.at - 20000);
+    if (grabando) grabacion.push(line);
+    if (ceroPendiente && s.imu_hz > 0 && s.tof_hz > 0) { ceroPendiente = false; send('cero'); }
+    return;
+  }
+  if (line.startsWith('PARO')) $('paro').textContent = 'último ' + line;
+  const m = line.match(/# Tope: ([\d.]+)/); if (m) { tope = Number(m[1]); $('tope').textContent = `tope: ${tope} %`; }
+  const t = line.match(/# Trim ([+-]?\d+)/); if (t) { trim = Number(t[1]); $('trim').textContent = trim; }
+  if (line.includes('===== Medio dron')) { log('# (el ESP32 arrancó / se reinició)'); send('v 20'); send('csv'); }
+  if (line.startsWith('#') || line.startsWith('PARO')) log(line);
+}
+async function readPort() {
+  const dec = new TextDecoder(); let pend = '';
+  try {
+    reader = port.readable.getReader();
+    while (!stopping) {
+      const { value, done } = await reader.read(); if (done) break;
+      pend += dec.decode(value, { stream: true });
+      let i; while ((i = pend.indexOf('\n')) >= 0) { receive(pend.slice(0, i)); pend = pend.slice(i + 1); }
+    }
+  } catch (e) { if (!stopping) { log('# USB: ' + e.message); $('message').textContent = 'Se perdió la conexión USB.'; } }
+  finally {
+    clearInterval(latido); latido = null;
+    if (reader) { reader.releaseLock(); reader = null; }
+    if (writer) { writer.releaseLock(); writer = null; }
+    try { await port.close(); } catch (e) {}
+    port = null; last = null; $('state').textContent = 'Desconectado'; $('state').className = 'pill';
+    $('connect').disabled = false; $('disconnect').disabled = true;
+  }
+}
+$('connect').onclick = async () => {
+  $('connect').disabled = true;
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    writer = port.writable.getWriter();
+    stopping = false; hist = []; campos = null;
+    $('disconnect').disabled = false; $('state').textContent = 'Esperando datos'; $('state').className = 'pill';
+    $('message').textContent = 'Conectado. El ESP32 se reinicia al abrir el puerto; espera ~2 s.';
+    reading = readPort();
+    latido = setInterval(() => send('k'), 100);       // si deja de llegar 0.5 s, el ESP32 hace PARO
+    await sleep(2500); await send('v 20'); await send('csv');
+    ceroPendiente = $('autoCero').checked;
+  } catch (e) { port = null; $('connect').disabled = false; $('message').textContent = e.name === 'NotFoundError' ? 'Selección cancelada.' : 'No se pudo abrir: ' + e.message + ' (¿otro programa usa el puerto?)'; }
+};
+$('disconnect').onclick = async () => { paro(); await sleep(150); stopping = true; if (reader) await reader.cancel(); if (reading) await reading; };
+
+// ---------- botones ----------
+function pedirTope(pct) {   // si piden más que el tope, preguntar
+  if (pct <= tope) return true;
+  if (!confirm(`Pediste ${pct} % y el tope es ${tope} %. ¿Subir el tope a ${pct} %?`)) return false;
+  send('max ' + pct); return true;
+}
+$('stop').onclick = paro;
+$('zGo').onclick = () => conGas('z ' + Number($('zIn').value));
+document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => { $('zIn').value = b.dataset.z; conGas('z ' + b.dataset.z); });
+$('baja').onclick = () => send('baja');
+$('mGo').onclick = () => { const v = Number($('mIn').value); if (pedirTope(v)) conGas('m ' + v); };
+$('m1Go').onclick = () => { const v = Number($('m1In').value); if (pedirTope(v)) conGas('m1 ' + v); };
+$('m2Go').onclick = () => { const v = Number($('m2In').value); if (pedirTope(v)) conGas('m2 ' + v); };
+const setTrim = v => { trim = Math.max(-100, Math.min(100, v)); send('trim ' + trim); $('trim').textContent = trim; };
+$('trimL').onclick = () => setTrim(trim - 5); $('trimR').onclick = () => setTrim(trim + 5); $('trim0').onclick = () => setTrim(0);
+$('maxGo').onclick = () => send('max ' + Number($('maxIn').value));
+$('hoverGo').onclick = () => send('hover ' + Number($('hoverIn').value));
+$('ganGo').onclick = async () => { await send('wn ' + Number($('wnIn').value)); await send('zeta ' + Number($('zetaIn').value)); };
+$('tofinv').onclick = () => send('tofinv'); $('acel0').onclick = () => send('acel 0'); $('acel1').onclick = () => send('acel 1');
+$('cero').onclick = () => send('cero'); $('eje').onclick = () => send('eje'); $('ver').onclick = () => send('ver');
+$('clear').onclick = () => { logs = []; $('log').textContent = ''; };
+$('rec').onclick = () => {
+  if (!grabando) { grabando = true; grabacion = [campos ? campos.join(',') : '']; $('rec').textContent = '■ Detener y descargar'; return; }
+  grabando = false; $('rec').textContent = '● Grabar CSV';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([grabacion.join('\n') + '\n'], { type: 'text/csv' }));
+  a.download = 'vuelo_' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.csv'; a.click();
+  $('recInfo').textContent = `${grabacion.length - 1} filas guardadas`;
+};
+
+// ---------- teclado ----------
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.preventDefault(); paro(); return; }        // Esc funciona siempre
+  if (e.target.tagName === 'INPUT') { if (e.key === 'Enter' && e.target.id === 'zIn') $('zGo').click(); return; }
+  if (e.key === ' ') { e.preventDefault(); paro(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); send('+'); }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); send('-'); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); setTrim(trim - 5); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); setTrim(trim + 5); }
+});
+// Igual que el dashboard de motores del equipo: si la página se oculta, se para.
+document.addEventListener('visibilitychange', () => { if (document.hidden) paro(); });
+window.addEventListener('beforeunload', paro);
+
+// ---------- dibujo ----------
+function plot(id, series, fijo) {   // series: [[campo, color, transformación?]]
+  const c = $(id), dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = c.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  const now = performance.now(), val = (s, f, fn) => fn ? fn(s[f]) : s[f];
+  let lo = fijo ? fijo[0] : Infinity, hi = fijo ? fijo[1] : -Infinity;
+  for (const s of hist) for (const [f, , fn] of series) { const v = val(s, f, fn); if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; } if (hi - lo < 1) hi = lo + 1;
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const X = t => 46 + (t - (now - 20000)) / 20000 * (w - 46), Y = v => h - 16 - (v - lo) / (hi - lo) * (h - 26);
+  ctx.font = '11px monospace'; ctx.fillStyle = '#91a6c2'; ctx.strokeStyle = '#293a51';
+  for (const v of [lo + pad, (lo + hi) / 2, hi - pad]) { ctx.beginPath(); ctx.moveTo(46, Y(v)); ctx.lineTo(w, Y(v)); ctx.stroke(); ctx.fillText(v.toFixed(Math.abs(hi - lo) < 10 ? 1 : 0), 0, Y(v) + 4); }
+  for (const [f, color, fn] of series) {
+    ctx.strokeStyle = color; ctx.lineWidth = 1.7; ctx.beginPath(); let prev = null;
+    for (const s of hist) { const v = val(s, f, fn); if (!Number.isFinite(v)) { prev = null; continue; }
+      if (!prev || s.at - prev.at > 500) ctx.moveTo(X(s.at), Y(v)); else ctx.lineTo(X(s.at), Y(v)); prev = s; }
+    ctx.stroke();
+  }
+}
+const pct = us => (us - 1000) / 10;
+setInterval(() => {
+  const fresco = last && performance.now() - lastAt < 1000;
+  if (port) { $('state').textContent = fresco ? 'Recibiendo · OK' : 'Sin datos recientes'; $('state').className = 'pill ' + (fresco ? 'good' : 'bad'); }
+  if (fresco) {
+    const s = last, m = s.modo | 0;
+    $('modo').textContent = MODOS[m] || '?'; $('modo').className = 'pill ' + (CLASE_MODO[m] || '');
+    $('imuHz').textContent = `IMU ${s.imu_hz} Hz`; $('imuHz').className = 'pill ' + (s.imu_hz >= 80 ? 'good' : 'bad');
+    $('tofHz').textContent = `ToF ${s.tof_hz} Hz`; $('tofHz').className = 'pill ' + (s.tof_hz >= 20 ? 'good' : 'bad');
+    $('z').textContent = s.z_kf.toFixed(1); $('zRaw').textContent = `ToF: ${s.z_tof.toFixed(0)} mm · IMU ${s.imu_hz} Hz · ToF ${s.tof_hz} Hz`;
+    $('zObj').textContent = s.z_obj.toFixed(0); $('zRef').textContent = `setpoint: ${s.z_ref.toFixed(1)} mm · vel ${s.vz_kf.toFixed(0)} mm/s`;
+    $('m1').textContent = pct(s.u_us).toFixed(1); $('m1us').textContent = s.u_us + ' µs';
+    const u2 = s.u2_us ?? s.u_us; $('m2').textContent = pct(u2).toFixed(1); $('m2us').textContent = u2 + ' µs';
+    $('brazo').textContent = Number.isFinite(s.brazo) ? s.brazo.toFixed(1) : 'sin cal.';
+    $('wbrazo').textContent = Number.isFinite(s.w_brazo) ? s.w_brazo.toFixed(1) + ' °/s' : "haz 'cero' y 'eje'";
+    $('hover').textContent = `hover actual: ${(s.hover_us / 10).toFixed(1)} %`;
+    if (s.trim_us !== undefined && Number.isFinite(s.trim_us)) { trim = s.trim_us; $('trim').textContent = trim; }
+  } else { for (const id of ['modo', 'imuHz', 'tofHz']) { $(id).className = 'pill'; } $('modo').textContent = '—'; $('imuHz').textContent = 'IMU —'; $('tofHz').textContent = 'ToF —'; }
+  plot('pZ', [['z_obj', '#65dfcf'], ['z_ref', '#5f7894'], ['z_tof', '#ffcc80'], ['z_kf', '#ff8a65']], [0, 30]);
+  plot('pU', [['u_us', '#83b6ff', pct], ['u2_us', '#e3acff', pct], ['hover_us', '#5f7894', v => v / 10]], [0, 10]);
+  plot('pPid', [['p_us', '#65dfcf'], ['i_us', '#ffcc80'], ['d_us', '#e3acff']]);
+  plot('pB', [['brazo', '#7fe2ba']], [-10, 10]);
+}, 100);
+
+if (!('serial' in navigator) || !window.isSecureContext) {
+  $('connect').disabled = true;
+  $('message').textContent = 'Abre esta página en Chrome o Edge desde http://localhost:8001/dashboard.html (ver README).';
+}
+</script>
+</html>
